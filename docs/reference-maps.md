@@ -51,3 +51,14 @@ credits; delivery readiness does not establish redistribution permission.
 
 BSP decompilation cannot recover every original entity, instance, asset or
 authoring detail. Keep provenance; inspect dependencies rather than guessing.
+
+## Import identity and spatial search
+
+Each import has its own provenance record. Checkout restores its active link
+alongside the map. If the link is stale or the receipt predates versioned
+links, copy reports ambiguous provenance and skips mounting. Reimport the
+original into a fresh path to establish a verified link. New local mounts use
+`|gameinfo_path|` so the workspace can move as a unit.
+
+Spatial filters use axial brush bounds and point origins. Omit the filter to
+include objects with unknown bounds such as displacement geometry.

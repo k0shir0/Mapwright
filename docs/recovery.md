@@ -70,8 +70,24 @@ per-map undo journals, so map undo/redo follows the restored document.
 The indexed ledger is `timeline/actions.sqlite3`. Human-readable immutable JSON
 receipts live under `timeline/events/`; committed events whose export was
 interrupted are exported on the next request. Neither expires automatically.
-History uses a sequence cursor and bounded pages; `logs` reads indexed lifecycle
-events. Small requests retain their exact arguments, including edit values and
+For a finite traversal of history, logs or artifacts, follow the returned
+`next_call` until it is null. In the CLI, pass the first page's `through` as
+`--through` along with `--after` for `action-history` or `--offset` for `logs`.
+Omit that bound to poll live. Use `logs --legacy` to inspect older rotated
+JSONL files. New events go to the permanent ledger.
+
+For `artifacts`, keep the category and pass `--snapshot` with `--offset`.
+The snapshot records names and sizes in `inventories/` for reuse across
+processes. File contents may change independently. Large result artifacts
+can have a checksummed `result-index/` sidecar. Field reads verify the raw
+file and selected chunks. Older unindexed results remain readable.
+
+Packages must fit the 128 MiB timeline limit after compression. If status
+reports `pending_snapshot_error` from a previous run, preserve the named
+oversized file by moving it to a separate untracked location, then recheck
+status before writing. Reads remain available while recovery is pending.
+
+Small requests retain their exact arguments, including edit values and
 native command labels. Source replacements and larger requests link an immutable
 `timeline/arguments/*.json` artifact, readable with `artifact` / `read_artifact`.
 Source bodies are hashed in receipts; exact saved bytes reside in the

@@ -161,6 +161,16 @@ class KZTests(unittest.TestCase):
         root = vmf.parse(self.project.source("kz_test.vmf")["source"])
         self.assertEqual(kz.box(vmf.find_id(root, solid, "solid"))["max"], [32, 64, 16])
 
+        from cli.hammerplusplus import reference
+
+        for point, count in (([1, 1, 1], 1), ([900, 900, 0], 0)):
+            found = reference.search(
+                self.project, "kz_test.vmf", minimum=point, maximum=point, kind="solid"
+            )
+            self.assertEqual(found["total"], count)
+            if count:
+                self.assertEqual(found["objects"][0]["bounds"]["max"], [32, 64, 16])
+
     def test_water_face_materials_ladder_owner_and_headroom(self):
         water = self.edit(
             op="add_box",

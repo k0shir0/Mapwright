@@ -481,7 +481,69 @@ class ReferenceTests(unittest.TestCase):
         self.assertNotIn(imported["provenance"]["assets_dir"], info.read_text())
         result = reference.copy_objects(**args)
         self.assertTrue(result["asset_mount"]["mounted"])
-        self.assertIn(imported["provenance"]["assets_dir"], info.read_text())
+        self.assertNotIn(imported["provenance"]["assets_dir"], info.read_text())
+        self.assertIn("|gameinfo_path|../.hammer-agent/imports/", info.read_text())
+
+    def test_checkout_tracks_identical_imports_with_different_assets(self):
+        def call(tool, **kwargs):
+            return api.execute(self.project, config, tool, kwargs)
+
+        imports = []
+        for contents in (b"first", b"second"):
+            path, config = self.fake_bsp({"materials/test.vmt": contents})
+            with patch.object(reference.subprocess, "run", self.decompile):
+                imported = call(
+                    "import_reference_map", source=str(path), output="ref.vmf"
+                )
+            changed = call(
+                "map_add_entity",
+                path="ref.vmf",
+                expected_revision=imported["revision"],
+                classname="info_target",
+                origin=[0, 0, 0],
+            )
+            imports.append(
+                (
+                    changed["timeline"]["head"],
+                    imported["provenance"],
+                    contents,
+                    changed["results"][0]["ids"][0],
+                )
+            )
+            if len(imports) == 1:
+                call(
+                    "delete_map_file",
+                    path="ref.vmf",
+                    expected_revision=changed["revision"],
+                )
+        game = self.root / "game"
+        game.mkdir()
+        (game / "gameinfo.txt").write_text(
+            'GameInfo { FileSystem { SearchPaths { Game "base" } } }'
+        )
+        config["game_dir"] = str(game)
+        for target, expected, data, entity in imports:
+            call(
+                "checkout_action",
+                target=target,
+                expected_head=call("timeline_status")["head"],
+            )
+            preview = call(
+                "copy_reference_objects",
+                source="ref.vmf",
+                destination="destination.vmf",
+                source_revision=self.revision("ref.vmf"),
+                expected_revision=self.revision("destination.vmf"),
+                selection=[{"id": entity, "kind": "entity"}],
+                dry_run=True,
+            )
+            self.assertEqual(preview["reference_provenance"], expected)
+            self.assertEqual(
+                (
+                    Path(preview["asset_mount"]["directory"]) / "materials/test.vmt"
+                ).read_bytes(),
+                data,
+            )
 
     def test_embedded_asset_traversal_fails_without_publishing(self):
         path, config = self.fake_bsp({"../escape.vmt": b"bad"})

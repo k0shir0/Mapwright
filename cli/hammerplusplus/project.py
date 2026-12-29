@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from collections import Counter
 import hashlib
 import json
 import os
@@ -142,6 +141,9 @@ class Project:
                 self._lock_state.action = previous
 
     def read(self, name: str) -> tuple[Path, bytes, str, str]:
+        return self._read(name)[:4]
+
+    def _read(self, name):
         path = self.map_path(name)
         if path.stat().st_size > 64 * 1024 * 1024:
             raise vmf.MapError("VMF exceeds the 64 MiB editing limit")
@@ -154,29 +156,50 @@ class Project:
             decoded = decode(data)
             self._decoded.put(revision, decoded)
         text, encoding = decoded
-        return path, data, text, encoding
+        return path, data, text, encoding, revision
 
-    def view(self, name: str):
-        path, data, text, encoding = self.read(name)
-        revision = digest(data)
+    def view(self, name: str, *, inspection=False):
+        path, data, text, encoding, revision = self._read(name)
         view = self._views.get(revision)
+        if view is None and inspection:
+            view = self._views.get(("pages", revision))
         if view is None:
             root = vmf.parse(text)
-            objects = [
-                n
-                for n in root.walk()
-                if n.value is None and n.key in ("world", "entity", "solid")
-            ]
             view = {
                 "root": root,
                 "index": vmf.id_index(root),
-                "objects": objects,
-                "counts": dict(Counter(n.key for n in objects)),
-                "classnames": dict(
-                    Counter(n.get("classname") for n in objects if n.key == "entity")
-                ),
+                "revision": revision,
+                **vmf.inspection_index(root),
             }
-            self._views.put(revision, view)
+            if not self._views.put(revision, view) and inspection:
+                # Keep only independently decodable object descriptions and
+                # their byte spans under the same LRU budget as full trees.
+                summaries = bytearray()
+                spans = []
+                for node in view["objects"]:
+                    start = len(summaries)
+                    try:
+                        summaries.extend(
+                            json.dumps(
+                                vmf.describe(node), separators=(",", ":")
+                            ).encode()
+                        )
+                    except ValueError:
+                        break  # Preserve page-local errors on malformed maps.
+                    if len(summaries) > self._views.budget:
+                        break
+                    spans.append((start, len(summaries)))
+                else:
+                    self._views.put(
+                        ("pages", revision),
+                        {
+                            "revision": revision,
+                            "counts": view["counts"],
+                            "classnames": view["classnames"],
+                            "objects": spans,
+                            "summaries": summaries,
+                        },
+                    )
         return path, data, text, encoding, view
 
     def inspect(self, name: str, offset: int = 0, limit: int = 100) -> dict:
@@ -184,24 +207,18 @@ class Project:
             raise vmf.MapError(
                 "offset must be nonnegative and limit between 1 and 1000"
             )
-        path, data, _, _, view = self.view(name)
-        objects = view["objects"]
+        path, _, _, _, view = self.view(name, inspection=True)
         return {
             "path": str(path),
-            "revision": digest(data),
-            "counts": dict(view["counts"]),
-            "classnames": dict(view["classnames"]),
-            "total": len(objects),
-            "offset": offset,
-            "objects": [vmf.describe(n) for n in objects[offset : offset + limit]],
-            "next_offset": offset + limit if offset + limit < len(objects) else None,
+            "revision": view["revision"],
+            **vmf.inspection_page(view, offset, limit),
         }
 
     def object(self, name: str, object_id: int, kind: str | None = None) -> dict:
-        _, data, text, _, view = self.view(name)
+        _, _, text, _, view = self.view(name)
         node = vmf.find_id(view["root"], object_id, kind, index=view["index"])
         return {
-            "revision": digest(data),
+            "revision": view["revision"],
             **vmf.describe(node),
             "source": text[node.start : node.end],
         }
@@ -282,6 +299,11 @@ class Project:
                 "status": "prepared",
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }
+            from .reference import receipt_path
+
+            link = receipt_path(self, path)
+            if link.exists():
+                receipt["reference"] = json.loads(link.read_bytes())
             atomic_write(
                 self.confined(f".hammer-agent/trash/{token}.json"),
                 json.dumps(receipt).encode(),
@@ -289,6 +311,7 @@ class Project:
             if path.read_bytes() != data:
                 raise vmf.MapError("Map changed before deletion")
             path.unlink()
+            link.unlink(missing_ok=True)
             receipt["status"] = "deleted"
             atomic_write(
                 self.confined(f".hammer-agent/trash/{token}.json"),
@@ -309,6 +332,12 @@ class Project:
             )
             path = self.map_path(receipt["path"])
             atomic_write(path, self.snapshot(receipt["revision"]), exclusive=True)
+            if "reference" in receipt:
+                from .reference import receipt_path
+
+                atomic_write(
+                    receipt_path(self, path), json.dumps(receipt["reference"]).encode()
+                )
             receipt["status"] = "restored"
             atomic_write(
                 self.confined(f".hammer-agent/trash/{token}.json"),
@@ -595,6 +624,14 @@ class Project:
             raise vmf.MapError("Map changed during transaction; inspect and retry")
         atomic_write(path, after)
         atomic_write(journal, json.dumps(state).encode())
+        from .reference import receipt_path
+
+        link = receipt_path(self, path)
+        if link.exists():
+            association = json.loads(link.read_bytes())
+            if association.get("active_revision") == before_hash:
+                association["active_revision"] = after_hash
+                atomic_write(link, json.dumps(association).encode())
 
     def apply(
         self,

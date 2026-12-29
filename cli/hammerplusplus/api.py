@@ -504,9 +504,10 @@ TOOLS.update(
             [],
         ),
         "action_history": spec(
-            "Read permanent indexed action history, including rejected/failed/read-only requests. after is a stable sequence cursor.",
+            "Read permanent indexed action history, including rejected/failed/read-only requests. Follow next_call with through for a finite traversal. Omit through to poll live.",
             {
                 "after": {"type": "integer", "minimum": 0},
+                "through": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
             },
             [],
@@ -527,13 +528,21 @@ TOOLS.update(
             False,
         ),
         "operation_log": spec(
-            "Read paginated permanent action events and errors. Source bodies are hashed; action_history offers indexed sequence cursors.",
-            PAGE,
+            "Read paginated permanent action events and errors. Follow next_call with through for a finite traversal. Set legacy for rotated JSONL.",
+            {
+                **PAGE,
+                "through": {"type": "integer", "minimum": 0},
+                "legacy": {"type": "boolean"},
+            },
             [],
         ),
         "list_artifacts": spec(
-            "List history, snapshots, trash tokens, receipts/builds, imports and checkpoints without hiding bridge state.",
-            {**PAGE, "category": STRING},
+            "List history, snapshots, trash tokens, receipts/builds, imports and checkpoints from a stable inventory. Follow next_call including snapshot.",
+            {
+                **PAGE,
+                "category": STRING,
+                "snapshot": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            },
             [],
         ),
         "read_artifact": spec(
@@ -956,7 +965,9 @@ def execute(project: Project, config: dict, action: str, args: dict) -> dict:
 
     mutating = action in TOOLS and not TOOLS[action]["readonly"]
     # Lock recovery has to inspect/remove the existing lock itself.
-    if action == "recover_lock" or isinstance(args, dict) and args.get("dry_run"):
+    if action == "recover_lock" or (
+        action != "checkout_action" and isinstance(args, dict) and args.get("dry_run")
+    ):
         mutating = False
     return timeline.run(
         project,
