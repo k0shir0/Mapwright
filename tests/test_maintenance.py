@@ -263,7 +263,7 @@ class MaintenanceTests(unittest.TestCase):
             "ok": True,
         }
         artifact = results.bounded(self.project, data)["response"]["artifact"]
-        path = self.root / artifact["path"]
+        path = self.project.confined(artifact["path"])
         index = results.index_path(self.project, artifact["revision"])
         self.assertTrue(index.exists())
         for field, start in (
