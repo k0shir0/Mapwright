@@ -483,6 +483,10 @@ class ReferenceTests(unittest.TestCase):
         self.assertTrue(result["asset_mount"]["mounted"])
         self.assertNotIn(imported["provenance"]["assets_dir"], info.read_text())
         self.assertIn("|gameinfo_path|../.hammer-agent/imports/", info.read_text())
+        with reference.catalog.game_filesystem(game).open_bin(
+            "materials/custom/test.vmt"
+        ) as asset:
+            self.assertEqual(asset.read(), b"test")
 
     def test_checkout_tracks_identical_imports_with_different_assets(self):
         def call(tool, **kwargs):
@@ -543,6 +547,38 @@ class ReferenceTests(unittest.TestCase):
                     Path(preview["asset_mount"]["directory"]) / "materials/test.vmt"
                 ).read_bytes(),
                 data,
+            )
+
+    def test_checkpoint_and_reverse_restore_identical_imports(self):
+        def call(tool, **kwargs):
+            return api.execute(self.project, config, tool, kwargs)
+
+        def restore(token):
+            state = call("inspect_checkpoint", token=token)
+            return call(
+                "restore_checkpoint",
+                token=token,
+                expected_revisions=state["current_revisions"],
+            )["reverse_checkpoint"]
+
+        path, config = self.fake_bsp({"materials/test.vmt": b"first"})
+        with patch.object(reference.subprocess, "run", self.decompile):
+            first = call("import_reference_map", source=str(path), output="ref.vmf")
+        checkpoint = call("create_checkpoint", paths=["ref.vmf"])["token"]
+        call("delete_map_file", path="ref.vmf", expected_revision=first["revision"])
+        path, config = self.fake_bsp({"materials/test.vmt": b"second"})
+        with patch.object(reference.subprocess, "run", self.decompile):
+            second = call("import_reference_map", source=str(path), output="ref.vmf")
+        self.assertEqual(first["revision"], second["revision"])
+        token = checkpoint
+        for contents in (b"first", b"second"):
+            token = restore(token)
+            active = reference.active_import(
+                self.project, self.root / "ref.vmf", first["revision"]
+            )
+            self.assertEqual(
+                (Path(active["assets_dir"]) / "materials/test.vmt").read_bytes(),
+                contents,
             )
 
     def test_embedded_asset_traversal_fails_without_publishing(self):

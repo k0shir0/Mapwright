@@ -94,18 +94,20 @@ def store_file(project, path):
         raise SnapshotLimit(
             f"Timeline files must be regular files no larger than 128 MiB: {path.relative_to(project.root)}"
         )
+    before = path.stat()
     folder = project.confined(".hammer-agent/checkpoints/blobs")
     folder.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix=".pending-", dir=folder)
     try:
         digest = hashlib.sha256()
         size = 0
-        before = path.stat()
         with os.fdopen(descriptor, "wb") as output, path.open("rb") as source:
             for block in iter(lambda: source.read(BUFFER), b""):
                 size += len(block)
                 if size > MAX_BYTES:
-                    raise MapError("Timeline file grew past 128 MiB during snapshot")
+                    raise SnapshotLimit(
+                        f"Timeline file grew past 128 MiB during snapshot: {path.relative_to(project.root)}"
+                    )
                 digest.update(block)
                 output.write(block)
             output.flush()
@@ -920,7 +922,7 @@ def known_files(project, config, tool, args):
         receipt = project.confined(f".hammer-agent/trash/{token}.json")
         deleted = json.loads(receipt.read_text("utf-8"))
         name = deleted["path"]
-        if "reference" in deleted:
+        if "reference" in deleted or "reference_bytes" in deleted:
             from .reference import receipt_path
 
             return [name, receipt_path(project, project.map_path(name))]

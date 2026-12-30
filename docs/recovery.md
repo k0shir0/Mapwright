@@ -73,12 +73,14 @@ interrupted are exported on the next request. Neither expires automatically.
 For a finite traversal of history, logs or artifacts, follow the returned
 `next_call` until it is null. In the CLI, pass the first page's `through` as
 `--through` along with `--after` for `action-history` or `--offset` for `logs`.
-Omit that bound to poll live. Use `logs --legacy` to inspect older rotated
-JSONL files. New events go to the permanent ledger.
+Omit that bound to poll live. Use `logs --legacy` and `--offset` to page through
+older rotated JSONL files. New events go to the permanent ledger.
 
 For `artifacts`, keep the category and pass `--snapshot` with `--offset`.
 The snapshot records names and sizes in `inventories/` for reuse across
-processes. File contents may change independently. Large result artifacts
+processes. The 16 most recently used snapshots are retained. Restart at the
+first page if a snapshot has expired. File contents may change independently.
+Large result artifacts
 can have a checksummed `result-index/` sidecar. Field reads verify the raw
 file and selected chunks. Older unindexed results remain readable.
 
@@ -176,6 +178,7 @@ a completed restore, inspect/restore its reverse checkpoint normally.
 Explicit checkpoints may include saved files under `.hammer-agent/builds/` and
 `.hammer-agent/imports/`; these files are tracked when restored. Timeline databases,
 checkpoint receipts/blobs and other recovery metadata remain excluded from restore.
+New checkpoints automatically capture active import links for the VMFs in scope.
 
 Checkpoints protect saved files. For editor-only changes, inspect and invoke
 Hammer's Edit/Undo command through the native control API, then verify staging.

@@ -5,8 +5,8 @@ Input: source BSP/VMF, destination VMF, requested objects and placement.
 1. `import-reference SOURCE references/source.vmf`: external reads are allowed;
    output is a new workspace VMF. BSP inputs require configured BSPSource Java.
 2. `find references/source.vmf --query TEXT`: inspect text/spatial matches,
-   then `object PATH ID --kind solid|entity`. Search bounds use plane points
-   and can be approximate. Use source/editor images to resolve ambiguity.
+   then `object PATH ID --kind solid|entity`. Use source/editor images to
+   resolve objects with unknown bounds.
 3. Inspect the destination. Call `copy-reference-objects @request.json` with
    both revisions and typed IDs; preview with `dry_run:true`.
 4. Review copied IDs, targetname mappings, external references and asset mounts.
@@ -54,8 +54,8 @@ authoring detail. Keep provenance; inspect dependencies rather than guessing.
 
 ## Import identity and spatial search
 
-Each import has its own provenance record. Checkout restores its active link
-alongside the map. If the link is stale or the receipt predates versioned
+Each import has its own provenance record. Checkout and new checkpoints restore
+its active link alongside the map. If the link is stale or the receipt predates versioned
 links, copy reports ambiguous provenance and skips mounting. Reimport the
 original into a fresh path to establish a verified link. New local mounts use
 `|gameinfo_path|` so the workspace can move as a unit.

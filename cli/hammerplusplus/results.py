@@ -214,8 +214,10 @@ def read_field(project, source, field, offset=0, limit=20):
         if field in document:
             value = document[field]
             if isinstance(value, dict):
+                start = min(offset, len(value))
+                end = min(offset + limit, len(value))
                 selected = (
-                    dict(islice(value.items(), offset, offset + limit)),
+                    dict(islice(value.items(), start, end)),
                     len(value),
                     "entries",
                 )

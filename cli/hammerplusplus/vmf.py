@@ -698,7 +698,10 @@ def describe(node: Node) -> dict:
 
 
 def validate(text: str) -> dict:
-    root = parse(text)
+    return validate_tree(parse(text))
+
+
+def validate_tree(root: Node) -> dict:
     errors, warnings = [], []
     ids = []
     if (

@@ -35,31 +35,54 @@ ENTITY_INPUTS = {
 
 def receipt_path(project: Project, path: Path) -> Path:
     path = project.canonical_map_path(path)
-    return project.confined(
-        ".hammer-agent/references/"
-        + digest(str(path.relative_to(project.root)).encode())
-        + ".json"
+    receipt = (
+        project.root
+        / ".hammer-agent"
+        / "references"
+        / (digest(str(path.relative_to(project.root)).encode()) + ".json")
     )
+    if project.confined(receipt) != receipt:
+        raise vmf.MapError("Import association paths cannot be redirected")
+    return receipt
+
+
+def read_import_json(path):
+    try:
+        data = json.loads(path.read_bytes())
+    except (FileNotFoundError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def active_import(project, path, revision):
     pointer = receipt_path(project, path)
     if not pointer.exists():
         return None
-    link = json.loads(pointer.read_bytes())
-    if link.get("active_revision") == revision and re.fullmatch(
-        "[0-9a-f]{32}", link.get("import_id", "")
+    link = read_import_json(pointer) or {}
+    import_id = link.get("import_id")
+    if (
+        link.get("active_revision") == revision
+        and isinstance(import_id, str)
+        and re.fullmatch("[0-9a-f]{32}", import_id)
     ):
-        record = project.confined(
-            f".hammer-agent/imports/{link['import_id']}/provenance.json"
-        )
-        if record.is_file():
+        record = project.confined(f".hammer-agent/imports/{import_id}/provenance.json")
+        try:
             raw = record.read_bytes()
+        except FileNotFoundError:
+            pass
+        else:
             if digest(raw) == link.get("checksum"):
-                record_data = json.loads(raw)
-                if record_data.get("assets_dir"):
-                    record_data["assets_dir"] = str(record.parent / "assets")
-                return record_data
+                try:
+                    record_data = json.loads(raw)
+                except ValueError:
+                    record_data = None
+                if (
+                    isinstance(record_data, dict)
+                    and record_data.get("import_id") == import_id
+                ):
+                    if record_data.get("assets_dir"):
+                        record_data["assets_dir"] = str(record.parent / "assets")
+                    return record_data
     # Old path-only receipts cannot distinguish imports of identical bytes.
     return {
         "status": "ambiguous",
@@ -179,7 +202,7 @@ def import_map(
                 raise vmf.MapError(f"{node.key} has invalid id {value!r}")
     revision = digest(data)
     inspection = vmf.inspection_page(vmf.inspection_index(root), 0, 20)
-    validation = {"revision": revision, **vmf.validate(text)}
+    validation = {"revision": revision, **vmf.validate_tree(root)}
     provenance = {
         "import_id": job.name,
         "source": str(original),
@@ -203,8 +226,10 @@ def import_map(
             "import_id": job.name,
             "checksum": digest(record),
         }
+        pointer = receipt_path(project, target)
+        pointer.unlink(missing_ok=True)
         atomic_write(target, data, exclusive=True)
-        atomic_write(receipt_path(project, target), json.dumps(link).encode())
+        atomic_write(pointer, json.dumps(link).encode())
     return {
         "path": str(target),
         "revision": revision,

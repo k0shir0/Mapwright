@@ -188,6 +188,74 @@ class MaintenanceTests(unittest.TestCase):
                         timeline.Timeline(project).status()["actions"], 1
                     )
 
+    def test_artifact_inventory_retains_only_recent_snapshots(self):
+        with patch.object(workspace, "INVENTORY_LIMIT", 2):
+            first = self.call("list_artifacts", limit=1)
+            self.call("list_artifacts", limit=1)
+            latest = self.call("list_artifacts", limit=1)
+        snapshots = self.project.confined(".hammer-agent/inventories")
+        self.assertEqual(len(list(snapshots.glob("*.json"))), 2)
+        with self.assertRaisesRegex(BackendError, "snapshot expired"):
+            self.call("list_artifacts", **first["next_call"]["arguments"])
+        page = self.call("list_artifacts", **latest["next_call"]["arguments"])
+        self.assertEqual(page["total"], latest["total"])
+
+    def test_malformed_provenance_does_not_break_edits_or_trash_restore(self):
+        source = self.root / "input.vmf"
+        source.write_bytes(vmf.new_map().encode())
+        imported = self.call(
+            "import_reference_map", source=str(source), output="ref.vmf"
+        )
+        link = reference.receipt_path(self.project, self.root / "ref.vmf")
+        malformed = b"{"
+        link.write_bytes(malformed)
+        edited = self.call(
+            "map_add_entity",
+            path="ref.vmf",
+            expected_revision=imported["revision"],
+            classname="info_target",
+            origin=[0, 0, 0],
+        )
+        self.assertEqual(
+            reference.active_import(
+                self.project, self.root / "ref.vmf", edited["revision"]
+            )["status"],
+            "ambiguous",
+        )
+        deleted = self.call(
+            "delete_map_file", path="ref.vmf", expected_revision=edited["revision"]
+        )
+        self.assertFalse(link.exists())
+        restored = self.call("restore_map_file", token=deleted["token"])
+        self.assertEqual(restored["revision"], edited["revision"])
+        self.assertEqual(link.read_bytes(), malformed)
+
+    def test_legacy_dict_artifact_offset_beyond_platform_limit(self):
+        raw = results.serialized({"mapping": {"key": "value"}})
+        path = f".hammer-agent/results/{digest(raw)}.json"
+        source = self.project.confined(path)
+        source.parent.mkdir(parents=True)
+        source.write_bytes(raw)
+        page = self.call("read_artifact", path=path, field="mapping", offset=10**30)
+        self.assertEqual(page["value"], {})
+        self.assertEqual(page["total"], 1)
+        self.assertIsNone(page["next_offset"])
+
+    def test_new_map_does_not_adopt_orphaned_import_with_identical_bytes(self):
+        self.call("create_map", path="input.vmf")
+        imported = self.call(
+            "import_reference_map",
+            source=str(self.root / "input.vmf"),
+            output="ref.vmf",
+        )
+        path = self.project.map_path("ref.vmf")
+        path.unlink()
+        created = self.call("create_map", path="ref.vmf")
+        self.assertEqual(created["revision"], imported["revision"])
+        self.assertIsNone(
+            reference.active_import(self.project, path, created["revision"])
+        )
+
     def test_streamed_mixed_checkpoint(self):
         for name in ("same", "changed", "gone"):
             (self.root / name).write_bytes(b"x")

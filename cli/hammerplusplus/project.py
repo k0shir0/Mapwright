@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from base64 import b64decode, b64encode
 from contextlib import contextmanager
 import hashlib
 import json
@@ -303,7 +304,9 @@ class Project:
 
             link = receipt_path(self, path)
             if link.exists():
-                receipt["reference"] = json.loads(link.read_bytes())
+                receipt["reference_bytes"] = b64encode(link.read_bytes()).decode(
+                    "ascii"
+                )
             atomic_write(
                 self.confined(f".hammer-agent/trash/{token}.json"),
                 json.dumps(receipt).encode(),
@@ -318,7 +321,9 @@ class Project:
                 json.dumps(receipt).encode(),
             )
         return {
-            **receipt,
+            **{
+                key: value for key, value in receipt.items() if key != "reference_bytes"
+            },
             "deleted": True,
             "recovery": "restore_map_file with this token",
         }
@@ -331,13 +336,19 @@ class Project:
                 self.confined(f".hammer-agent/trash/{token}.json").read_text()
             )
             path = self.map_path(receipt["path"])
-            atomic_write(path, self.snapshot(receipt["revision"]), exclusive=True)
-            if "reference" in receipt:
-                from .reference import receipt_path
+            from .reference import receipt_path
 
-                atomic_write(
-                    receipt_path(self, path), json.dumps(receipt["reference"]).encode()
-                )
+            link = receipt_path(self, path)
+            raw_link = None
+            if "reference_bytes" in receipt:
+                raw_link = b64decode(receipt["reference_bytes"], validate=True)
+            elif "reference" in receipt:
+                raw_link = json.dumps(receipt["reference"]).encode()
+            atomic_write(path, self.snapshot(receipt["revision"]), exclusive=True)
+            if raw_link is None:
+                link.unlink(missing_ok=True)
+            else:
+                atomic_write(link, raw_link)
             receipt["status"] = "restored"
             atomic_write(
                 self.confined(f".hammer-agent/trash/{token}.json"),
@@ -453,6 +464,10 @@ class Project:
                         ),
                     )
             data = text.replace("\n", "\r\n").encode("utf-8")
+            from .reference import receipt_path
+
+            # A previously removed map can have an orphaned import link.
+            receipt_path(self, path).unlink(missing_ok=True)
             # Publish the completed file exclusively, never an incomplete new map.
             atomic_write(path, data, exclusive=True)
         return self.inspect(name)
@@ -603,12 +618,16 @@ class Project:
         return state
 
     def publish(self, path: Path, before: bytes, after: bytes, old: dict, state: dict):
+        from .reference import read_import_json, receipt_path
+
         state = {
             **state,
             "path": self.canonical_map_path(path).relative_to(self.root).as_posix(),
             "journal_version": 2,
         }
         before_hash, after_hash = digest(before), digest(after)
+        link = receipt_path(self, path)
+        association = read_import_json(link)
         self.snapshot(before_hash, before)
         self.snapshot(after_hash, after)
         if path.read_bytes() != before:
@@ -624,14 +643,9 @@ class Project:
             raise vmf.MapError("Map changed during transaction; inspect and retry")
         atomic_write(path, after)
         atomic_write(journal, json.dumps(state).encode())
-        from .reference import receipt_path
-
-        link = receipt_path(self, path)
-        if link.exists():
-            association = json.loads(link.read_bytes())
-            if association.get("active_revision") == before_hash:
-                association["active_revision"] = after_hash
-                atomic_write(link, json.dumps(association).encode())
+        if association and association.get("active_revision") == before_hash:
+            association["active_revision"] = after_hash
+            atomic_write(link, json.dumps(association).encode())
 
     def apply(
         self,
