@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 import io
 import json
+import os
 from pathlib import Path
 import re
 import struct
@@ -12,7 +13,7 @@ import subprocess
 import uuid
 import zipfile
 
-from . import vmf, catalog
+from . import vmf, catalog, kz
 from .backend import BackendError, configured_path, require_tool
 from .project import Project, atomic_write, decode, digest
 
@@ -33,11 +34,60 @@ ENTITY_INPUTS = {
 
 
 def receipt_path(project: Project, path: Path) -> Path:
-    return project.confined(
-        ".hammer-agent/references/"
-        + digest(str(path.relative_to(project.root)).encode())
-        + ".json"
+    path = project.canonical_map_path(path)
+    receipt = (
+        project.root
+        / ".hammer-agent"
+        / "references"
+        / (digest(str(path.relative_to(project.root)).encode()) + ".json")
     )
+    if project.confined(receipt) != receipt:
+        raise vmf.MapError("Import association paths cannot be redirected")
+    return receipt
+
+
+def read_import_json(path):
+    try:
+        data = json.loads(path.read_bytes())
+    except (FileNotFoundError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def active_import(project, path, revision):
+    pointer = receipt_path(project, path)
+    if not pointer.exists():
+        return None
+    link = read_import_json(pointer) or {}
+    import_id = link.get("import_id")
+    if (
+        link.get("active_revision") == revision
+        and isinstance(import_id, str)
+        and re.fullmatch("[0-9a-f]{32}", import_id)
+    ):
+        record = project.confined(f".hammer-agent/imports/{import_id}/provenance.json")
+        try:
+            raw = record.read_bytes()
+        except FileNotFoundError:
+            pass
+        else:
+            if digest(raw) == link.get("checksum"):
+                try:
+                    record_data = json.loads(raw)
+                except ValueError:
+                    record_data = None
+                if (
+                    isinstance(record_data, dict)
+                    and record_data.get("import_id") == import_id
+                ):
+                    if record_data.get("assets_dir"):
+                        record_data["assets_dir"] = str(record.parent / "assets")
+                    return record_data
+    # Old path-only receipts cannot distinguish imports of identical bytes.
+    return {
+        "status": "ambiguous",
+        "warning": "Cannot verify import association. Assets were not mounted.",
+    }
 
 
 def import_map(
@@ -145,32 +195,47 @@ def import_map(
     root = vmf.parse(text)
     if len(root.blocks("world")) != 1:
         raise vmf.MapError("Imported VMF has no unique world block")
+    for node in root.walk():
+        if node.value is None and node.key in ("world", "entity", "solid", "side"):
+            value = node.get("id")
+            if not value.isdecimal() or int(value) < 1:
+                raise vmf.MapError(f"{node.key} has invalid id {value!r}")
+    revision = digest(data)
+    inspection = vmf.inspection_page(vmf.inspection_index(root), 0, 20)
+    validation = {"revision": revision, **vmf.validate_tree(root)}
     provenance = {
+        "import_id": job.name,
         "source": str(original),
         "source_revision": digest(raw),
-        "revision": digest(data),
+        "revision": revision,
         "format": original.suffix[1:].lower(),
         "output": str(target.relative_to(project.root)),
-        "status": "prepared",
+        "status": "complete",
         "decompiler_command": command,
         "assets_dir": str(assets) if assets.exists() else None,
         "warnings": warnings,
         "log": str(job / "decompile.log") if command else None,
     }
     with project.locked():
-        # Record provenance before publishing the imported map.
-        atomic_write(
-            receipt_path(project, target), json.dumps(provenance, indent=2).encode()
-        )
+        if target.exists():
+            raise vmf.MapError("Import output exists; choose a new path")
+        record = json.dumps(provenance, indent=2).encode()
+        atomic_write(job / "provenance.json", record, exclusive=True)
+        link = {
+            "active_revision": revision,
+            "import_id": job.name,
+            "checksum": digest(record),
+        }
+        pointer = receipt_path(project, target)
+        pointer.unlink(missing_ok=True)
         atomic_write(target, data, exclusive=True)
-        provenance["status"] = "complete"
-        atomic_write(
-            receipt_path(project, target), json.dumps(provenance, indent=2).encode()
-        )
+        atomic_write(pointer, json.dumps(link).encode())
     return {
-        **project.inspect(output, limit=20),
+        "path": str(target),
+        "revision": revision,
+        **inspection,
         "provenance": provenance,
-        "validation": project.validate(output),
+        "validation": validation,
     }
 
 
@@ -193,25 +258,26 @@ def objects(root: vmf.Node):
 
 
 def bounds(node: vmf.Node):
-    coordinates = []
-    for item in node.walk():
-        if item.key == "plane" and item.value is not None:
-            try:
-                values = vmf.vector(item.value, 9)
-                coordinates.extend(values[i : i + 3] for i in (0, 3, 6))
-            except vmf.MapError:
-                pass
-    if not coordinates and node.props("origin"):
+    solids = (
+        [node]
+        if node.key == "solid"
+        else [n for n in node.walk() if n.key == "solid" and n.value is None]
+    )
+    if solids:
+        boxes = [kz.box(solid) for solid in solids]
+        if not all(boxes):
+            return None
+        return {
+            key: [fn(b[key][i] for b in boxes) for i in range(3)]
+            for key, fn in (("min", min), ("max", max))
+        }
+    if node.props("origin"):
         try:
-            coordinates = [vmf.vector(node.get("origin"))]
+            origin = vmf.vector(node.get("origin"))
+            return {"min": origin, "max": origin}
         except vmf.MapError:
             pass
-    if not coordinates:
-        return None
-    return {
-        "min": [min(p[i] for p in coordinates) for i in range(3)],
-        "max": [max(p[i] for p in coordinates) for i in range(3)],
-    }
+    return None
 
 
 def search(
@@ -224,7 +290,7 @@ def search(
     offset: int = 0,
     limit: int = 100,
 ) -> dict:
-    _, data, text, _, view = project.view(path)
+    _, _, text, _, view = project.view(path)
     root = view["root"]
     if (minimum is None) != (maximum is None):
         raise vmf.MapError("Spatial filtering requires both minimum and maximum")
@@ -233,16 +299,17 @@ def search(
     if lo and not all(a <= b for a, b in zip(lo, hi)):
         raise vmf.MapError("Invalid selection bounds")
     tokens = query.casefold().split()
-    cache_key = (digest(data), query, tuple(lo or []), tuple(hi or []), kind)
+    cache_key = (view["revision"], query, tuple(lo or []), tuple(hi or []), kind)
     matches = project._searches.get(cache_key)
     if matches is None:
         matches = search_objects(root, text, tokens, lo, hi, kind)
         project._searches.put(cache_key, matches)
     return {
-        "revision": digest(data),
+        "revision": view["revision"],
         "total": len(matches),
         "objects": matches[offset : offset + limit],
         "next_offset": offset + limit if offset + limit < len(matches) else None,
+        "bounds_scope": "Spatial filters include only proven axial brush bounds and point origins. Omit the filter to inspect unknown geometry.",
         "selection_help": "Interpret the user description using these names, materials, spatial bounds and object sources; do not guess ambiguous unnamed geometry.",
     }
 
@@ -268,7 +335,7 @@ def search_objects(root, text, tokens, lo, hi, kind):
             {
                 **vmf.describe(node),
                 "bounds": box,
-                "bounds_kind": "plane-points (conservative for non-axial brushes)",
+                "bounds_kind": "axial planes or point origin" if box else "unknown",
                 "materials": dict(materials),
                 "brushes": sum(n.key == "solid" for n in node.walk())
                 + (node.key == "solid"),
@@ -649,8 +716,7 @@ def copy_objects(
         [{"op": "replace_source", "source": dst_text}],
         True,
     )
-    source_info = receipt_path(project, source_path)
-    provenance = json.loads(source_info.read_text()) if source_info.exists() else None
+    provenance = active_import(project, source_path, source_revision)
     asset_mount = {"required": False, "mounted": False}
     if provenance and provenance.get("assets_dir"):
         assets = project.confined(provenance["assets_dir"])
@@ -746,7 +812,12 @@ def copy_objects(
                                 (
                                     position,
                                     position,
-                                    "\n\tGame " + vmf.quote(str(assets)) + "\n",
+                                    "\n\tGame "
+                                    + vmf.quote(
+                                        "|gameinfo_path|"
+                                        + Path(os.path.relpath(assets, game)).as_posix()
+                                    )
+                                    + "\n",
                                 )
                             ],
                         )

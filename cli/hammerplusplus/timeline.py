@@ -55,7 +55,7 @@ def file_path(project, name):
         )
         journal = (
             len(parts) == 3
-            and parts[1] == "history"
+            and parts[1] in {"history", "references"}
             and len(path.stem) == 64
             and all(c in "0123456789abcdef" for c in path.stem)
             and path.suffix == ".json"
@@ -82,24 +82,32 @@ def file_hash(path):
     return digest.hexdigest()
 
 
+class SnapshotLimit(MapError):
+    """An existing file must be preserved outside the tracked path before retry."""
+
+
 def store_file(project, path):
     """Hash/copy once using bounded memory, publishing immutable checkpoint blobs."""
     if not path.exists():
         return None
     if not path.is_file() or path.stat().st_size > MAX_BYTES:
-        raise MapError("Timeline files must be regular files no larger than 128 MiB")
+        raise SnapshotLimit(
+            f"Timeline files must be regular files no larger than 128 MiB: {path.relative_to(project.root)}"
+        )
+    before = path.stat()
     folder = project.confined(".hammer-agent/checkpoints/blobs")
     folder.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix=".pending-", dir=folder)
     try:
         digest = hashlib.sha256()
         size = 0
-        before = path.stat()
         with os.fdopen(descriptor, "wb") as output, path.open("rb") as source:
             for block in iter(lambda: source.read(BUFFER), b""):
                 size += len(block)
                 if size > MAX_BYTES:
-                    raise MapError("Timeline file grew past 128 MiB during snapshot")
+                    raise SnapshotLimit(
+                        f"Timeline file grew past 128 MiB during snapshot: {path.relative_to(project.root)}"
+                    )
                 digest.update(block)
                 output.write(block)
             output.flush()
@@ -372,27 +380,61 @@ class Timeline:
         data["next_offset"] = offset + limit if len(files) > limit else None
         return data
 
-    def history(self, after=0, limit=100):
+    def history(self, after=0, limit=100, through=None):
         with self.connect() as db:
+            latest = db.execute("SELECT max(sequence) FROM actions").fetchone()[0]
+            through = latest if through is None else min(latest, through)
             rows = db.execute(
                 "SELECT sequence,id,parent,tool,status,started,elapsed,changed,error "
-                "FROM actions WHERE sequence>? ORDER BY sequence LIMIT ?",
-                (after, limit + 1),
+                "FROM actions WHERE sequence>? AND sequence<=? ORDER BY sequence LIMIT ?",
+                (after, through, limit + 1),
             ).fetchall()
         return {
+            "through": through,
+            "next_call": (
+                {
+                    "tool": "action_history",
+                    "arguments": {
+                        "after": rows[limit - 1]["sequence"],
+                        "through": through,
+                        "limit": limit,
+                    },
+                }
+                if len(rows) > limit
+                else None
+            ),
             "actions": [dict(row) for row in rows[:limit]],
             "next_after": rows[limit - 1]["sequence"] if len(rows) > limit else None,
             "head": self.head(),
         }
 
-    def operations(self, offset=0, limit=100):
+    def operations(self, offset=0, limit=100, through=None):
         with self.connect() as db:
+            latest = db.execute(
+                "SELECT coalesce(max(sequence),0) FROM events"
+            ).fetchone()[0]
+            through = latest if through is None else min(latest, through)
             rows = db.execute(
-                "SELECT payload FROM events ORDER BY sequence LIMIT ? OFFSET ?",
-                (limit, offset),
+                "SELECT payload FROM events WHERE sequence<=? ORDER BY sequence LIMIT ? OFFSET ?",
+                (through, limit, offset),
             ).fetchall()
-            total = db.execute("SELECT count(*) FROM events").fetchone()[0]
+            total = db.execute(
+                "SELECT count(*) FROM events WHERE sequence<=?", (through,)
+            ).fetchone()[0]
         return {
+            "through": through,
+            "next_call": (
+                {
+                    "tool": "operation_log",
+                    "arguments": {
+                        "offset": offset + limit,
+                        "through": through,
+                        "limit": limit,
+                    },
+                }
+                if offset + limit < total
+                else None
+            ),
             "events": [json.loads(row[0]) for row in rows],
             "total": total,
             "next_offset": offset + limit if offset + limit < total else None,
@@ -524,6 +566,11 @@ class Action:
         self.timeline.export_events()
         if path.suffix.lower() == ".vmf" and ".hammer-agent" not in path.parts:
             self.track(self.project.journal_path(path))
+            from .reference import receipt_path
+
+            receipt = receipt_path(self.project, path)
+            if receipt.exists():
+                self.track(receipt)
 
     def prepare(self):
         with self.timeline.connect() as db:
@@ -604,6 +651,22 @@ class Action:
                 "UPDATE files SET after_hash=?,after_known=1 WHERE action=? AND path=?",
                 observed,
             )
+            # The file updates above hold the SQLite writer lock. A stale
+            # attempt may retain evidence but must never move a newer tip.
+            promote = changed
+            if (
+                changed
+                and db.execute("SELECT action FROM refs WHERE name='HEAD'").fetchone()[
+                    0
+                ]
+                != parent
+            ):
+                conflict = "Timeline HEAD conflict during finalization"
+                if status in ("completed", "dispatched"):
+                    raise MapError(conflict)
+                promote = False
+                status = "conflicted"
+                error = f"{conflict}: {error or ''}"
             db.execute(
                 "UPDATE actions SET status=?,finalized=1,changed=?,elapsed=?,result=?,error=?,details=? "
                 "WHERE id=?",
@@ -617,14 +680,10 @@ class Action:
                     self.id,
                 ),
             )
-            if changed:
-                # Never remove the previous tip, including descendants of a checkout.
-                previous = db.execute(
-                    "SELECT action FROM refs WHERE name='HEAD'"
-                ).fetchone()[0]
+            if promote:
                 db.execute(
                     "INSERT OR IGNORE INTO refs VALUES (?,?)",
-                    ("retained/" + previous, previous),
+                    ("retained/" + parent, parent),
                 )
                 db.execute("UPDATE refs SET action=? WHERE name='HEAD'", (self.id,))
             self.timeline.event(
@@ -849,6 +908,10 @@ def known_files(project, config, tool, args):
         return names
     elif tool == "import_reference_map":
         name = args.get("output")
+        if isinstance(name, str):
+            from .reference import receipt_path
+
+            return [name, receipt_path(project, project.map_path(name))]
     elif tool in ("capture_editor", "package_map"):
         name = args.get("output")
     elif tool == "restore_map_file" and isinstance(args.get("token"), str):
@@ -857,13 +920,21 @@ def known_files(project, config, tool, args):
 
         identifier(token)
         receipt = project.confined(f".hammer-agent/trash/{token}.json")
-        name = json.loads(receipt.read_text("utf-8"))["path"]
+        deleted = json.loads(receipt.read_text("utf-8"))
+        name = deleted["path"]
+        if "reference" in deleted or "reference_bytes" in deleted:
+            from .reference import receipt_path
+
+            return [name, receipt_path(project, project.map_path(name))]
     elif tool in ("restore_checkpoint", "resume_recovery"):
         from . import workspace
 
         if tool == "restore_checkpoint":
-            state = workspace.checkpoint_status(project, args.get("token", ""))
-            return list(state["current_revisions"])
+            return sorted(
+                workspace.checkpoint_names(
+                    project, workspace.load_checkpoint(project, args.get("token", ""))
+                )
+            )
         token = workspace.identifier(args.get("token", ""))
         receipt = project.confined(f".hammer-agent/recovery/{token}.json")
         return [
@@ -892,7 +963,13 @@ def _run(project, config, tool, arguments, callback, mutating, validate):
     try:
         if validate is not None:
             validate()
-        timeline.reconcile(config)
+        recovery_error = None
+        try:
+            timeline.reconcile(config)
+        except SnapshotLimit as exc:
+            if mutating or tool == "checkout_action":
+                raise
+            recovery_error = str(exc)
         with project.action_locked() if mutating else nullcontext():
             try:
                 token = _active.set(action)
@@ -900,6 +977,8 @@ def _run(project, config, tool, arguments, callback, mutating, validate):
                     action.track(name)
                 action.prepare()
                 result = callback()
+                if recovery_error:
+                    result = {**result, "pending_snapshot_error": recovery_error}
                 receipt = action.finish(
                     (
                         "dispatched"

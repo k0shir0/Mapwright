@@ -15,7 +15,7 @@ class MapError(AgentError):
     pass
 
 
-@dataclass
+@dataclass(slots=True)
 class Node:
     key: str
     start: int
@@ -48,7 +48,7 @@ def unquote(token: str) -> str:
     if not token.startswith('"'):
         return token
     # VMF does not interpret C escapes such as \n in Windows paths.
-    return re.sub(r'\\(["\\])', r"\1", token[1:-1])
+    return token[1:-1].replace(r"\"", '"')
 
 
 def quote(value: Any) -> str:
@@ -61,37 +61,35 @@ def quote(value: Any) -> str:
     return '"' + value + '"'
 
 
-def parse(text: str) -> Node:
-    tokens = []
+def tokens_for(text):
     pos = 1 if text.startswith("\ufeff") else 0
     for match in TOKEN.finditer(text, pos):
         if match.start() != pos:
             raise MapError(f"Invalid VMF token at offset {pos}")
         pos = match.end()
         token = match.group()
-        if token.isspace() or token.startswith("//"):
-            continue
-        tokens.append((token, match.start(), match.end()))
+        if not token.isspace() and not token.startswith("//"):
+            yield token, match.start(), pos
     if pos != len(text):
         raise MapError(f"Unterminated VMF string at offset {pos}")
-    cursor = 0
+
+
+def parse(text: str) -> Node:
+    tokens = tokens_for(text)
 
     def read(depth: int, nested: bool) -> tuple[list[Node], int, int]:
-        nonlocal cursor
         if depth > 128:
             raise MapError("VMF nesting exceeds 128 levels")
         nodes = []
-        while cursor < len(tokens):
-            key, start, _ = tokens[cursor]
-            cursor += 1
+        for key, start, key_end in tokens:
             if key == "}":
                 if not nested:
                     raise MapError("Unexpected closing brace")
-                return nodes, start, tokens[cursor - 1][2]
-            if key == "{" or cursor >= len(tokens):
+                return nodes, start, key_end
+            pair = next(tokens, None)
+            if key == "{" or pair is None:
                 raise MapError("Expected VMF key/value or block")
-            value, vstart, vend = tokens[cursor]
-            cursor += 1
+            value, vstart, vend = pair
             if value == "{":
                 children, close, end = read(depth + 1, True)
                 nodes.append(
@@ -494,6 +492,13 @@ def mutate(
             raise MapError(
                 "Properties can only be set on a world, entity, solid or side"
             )
+        if _changes is not None:
+            for key, value in props.items():
+                fields = node.props(key)
+                if key == "id" or len(fields) != 1 or value is None:
+                    return text, None
+                _changes.append((fields[0].value_start, fields[0].end, quote(value)))
+            return text, {"op": op, "ids": [operation["id"]]}
         return set_properties(text, node, props), {"op": op, "ids": [operation["id"]]}
     if op == "add_output":
         if node.key != "entity":
@@ -590,6 +595,21 @@ def mutate(
 
 
 def mutate_many(text: str, operations: list[dict]) -> tuple[str, list[dict]]:
+    if len(operations) > 1 and all(
+        isinstance(op, dict) and op.get("op") == "set_properties" for op in operations
+    ):
+        root = parse(text)
+        index = id_index(root)
+        changes, results = [], []
+        seen = set()
+        for op in operations:
+            _, result = mutate(text, op, _root=root, _index=index, _changes=changes)
+            if result is None or op["id"] in seen:
+                break
+            seen.add(op["id"])
+            results.append(result)
+        else:
+            return replace(text, changes), results
     # Independent translations keep their original source spans. Overlapping or
     # mixed edits retain sequential semantics, including ID allocation.
     if len(operations) > 1 and all(
@@ -622,9 +642,10 @@ def mutate_many(text: str, operations: list[dict]) -> tuple[str, list[dict]]:
 
 
 def inspect(text: str, offset: int = 0, limit: int = 100) -> dict:
-    root = parse(text)
-    if offset < 0 or not 1 <= limit <= 1000:
-        raise MapError("offset must be nonnegative and limit between 1 and 1000")
+    return inspection_page(inspection_index(parse(text)), offset, limit)
+
+
+def inspection_index(root):
     objects = [
         n
         for n in root.walk()
@@ -636,9 +657,27 @@ def inspect(text: str, offset: int = 0, limit: int = 100) -> dict:
         "classnames": dict(
             Counter(n.get("classname") for n in objects if n.key == "entity")
         ),
+        "objects": objects,
+    }
+
+
+def inspection_page(view, offset, limit):
+    if offset < 0 or not 1 <= limit <= 1000:
+        raise MapError("offset must be nonnegative and limit between 1 and 1000")
+    objects = view["objects"]
+    selected = objects[offset : offset + limit]
+    if "summaries" in view:
+        import json
+
+        page = [json.loads(view["summaries"][start:end]) for start, end in selected]
+    else:
+        page = [describe(n) for n in selected]
+    return {
+        "counts": dict(view["counts"]),
+        "classnames": dict(view["classnames"]),
         "total": len(objects),
         "offset": offset,
-        "objects": [describe(n) for n in objects[offset : offset + limit]],
+        "objects": page,
         "next_offset": offset + limit if offset + limit < len(objects) else None,
     }
 
@@ -659,7 +698,10 @@ def describe(node: Node) -> dict:
 
 
 def validate(text: str) -> dict:
-    root = parse(text)
+    return validate_tree(parse(text))
+
+
+def validate_tree(root: Node) -> dict:
     errors, warnings = [], []
     ids = []
     if (

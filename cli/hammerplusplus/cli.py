@@ -236,6 +236,10 @@ def parser():
         sub.add_argument("--limit", type=int, default=100)
         if command == "artifacts":
             sub.add_argument("--category", default="")
+            sub.add_argument("--snapshot", default=argparse.SUPPRESS)
+        else:
+            sub.add_argument("--through", type=int, default=argparse.SUPPRESS)
+            sub.add_argument("--legacy", action="store_true")
     sub = commands.add_parser("artifact")
     sub.add_argument(
         "--field",
@@ -265,6 +269,7 @@ def parser():
     commands.add_parser("timeline-status")
     sub = commands.add_parser("action-history")
     sub.add_argument("--after", type=int, default=0)
+    sub.add_argument("--through", type=int, default=argparse.SUPPRESS)
     sub.add_argument("--limit", type=int, default=100)
     sub = commands.add_parser("action")
     sub.add_argument("action_id")

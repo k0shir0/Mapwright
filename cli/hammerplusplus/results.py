@@ -1,6 +1,7 @@
 """Bound transport context while retaining immutable, byte-pageable evidence."""
 
 import json
+from itertools import islice
 
 from .project import atomic_write, digest
 
@@ -26,6 +27,8 @@ def bounded(project, result, mode="bounded", budget=MAX_RESULT_BYTES):
 
         if file_digest(artifact) != revision:
             raise ValueError("Immutable result artifact checksum mismatch")
+    if len(raw) >= 256 * 1024:
+        write_index(project, revision, result, raw)
     preview, omitted, counts = {}, [], {}
     for key, value in result.items():
         size = len(serialized(value))
@@ -98,6 +101,94 @@ def bounded(project, result, mode="bounded", budget=MAX_RESULT_BYTES):
     return preview
 
 
+def index_path(project, revision):
+    return project.confined(f".hammer-agent/result-index/{revision}.json")
+
+
+def write_index(project, revision, result, raw):
+    """Index ranges in the original compact ASCII JSON, without copying evidence."""
+    path = index_path(project, revision)
+    if path.exists():
+        return
+    fields = {}
+    cursor = 1
+    for key, value in result.items():
+        if not isinstance(key, str) or isinstance(value, tuple):
+            return
+        cursor += len(serialized(key)) + 1
+        chunks = []
+        if isinstance(value, (list, dict, str)):
+            unit = "characters" if isinstance(value, str) else "entries"
+            step = 32768 if isinstance(value, str) else 128
+            total = len(value)
+            opening = raw[cursor : cursor + 1]
+            cursor += 1
+            items = iter(value.items()) if isinstance(value, dict) else None
+            for i in range(0, total, step):
+                part = (
+                    dict(islice(items, step))
+                    if items is not None
+                    else value[i : i + step]
+                )
+                encoded = serialized(part)[1:-1]
+                if i and opening != b'"':
+                    cursor += 1
+                if not raw.startswith(encoded, cursor):
+                    return  # Noncanonical input can still use the legacy reader.
+                chunks.append([cursor, len(encoded), digest(encoded)])
+                cursor += len(encoded)
+            cursor += 1
+        else:
+            unit, step, total, opening = "values", 1, 1, b""
+            encoded = serialized(value)
+            chunks.append([cursor, len(encoded), digest(encoded)])
+            cursor += len(encoded)
+        fields[key] = [unit, total, step, opening.decode(), chunks]
+        cursor += 1
+    if cursor != len(raw):
+        return
+    data = serialized([revision, fields])
+    try:
+        atomic_write(path, digest(data).encode() + b"\n" + data, exclusive=True)
+    except FileExistsError:
+        pass
+
+
+def indexed_page(source, index, field, offset, limit):
+    from .streams import copy_hash
+    from .vmf import MapError
+
+    checksum, _, data = index.read_bytes().partition(b"\n")
+    if digest(data).encode() != checksum:
+        raise MapError("Result index checksum mismatch")
+    revision, fields = json.loads(data)
+    with source.open("rb") as stream:
+        # Keep full evidence verification, including bytes outside this page.
+        if revision != source.stem or copy_hash(stream) != revision:
+            raise MapError("Immutable result artifact checksum mismatch")
+        if field not in fields:
+            return None
+        unit, total, step, opening, chunks = fields[field]
+        closing = {'"': '"', "[": "]", "{": "}", "": ""}[opening]
+        page = {'"': "", "[": [], "{": {}, "": None}[opening]
+        end = min(offset + limit, total)
+        for i in range(offset // step, (end + step - 1) // step):
+            start, size, expected = chunks[i]
+            stream.seek(start)
+            raw = stream.read(size)
+            if digest(raw) != expected:
+                raise MapError("Immutable result chunk checksum mismatch")
+            part = json.loads(opening + raw.decode("ascii") + closing)
+            lo, hi = max(0, offset - i * step), end - i * step
+            if isinstance(part, dict):
+                page.update(islice(part.items(), lo, hi))
+            elif opening:
+                page += part[lo:hi]
+            else:
+                page = part
+        return page, total, unit
+
+
 def read_field(project, source, field, offset=0, limit=20):
     """Select one field without sending unrelated result data to the agent."""
     from .vmf import MapError
@@ -110,11 +201,35 @@ def read_field(project, source, field, offset=0, limit=20):
         raise MapError(
             "Field selection requires an immutable .hammer-agent/results JSON artifact"
         )
-    raw = source.read_bytes()
-    if digest(raw) != source.stem:
-        raise MapError("Immutable result artifact checksum mismatch")
-    document = json.loads(raw)
-    if field not in document:
+    limit = min(limit, 1000)
+    index = index_path(project, source.stem)
+    if index.is_file():
+        selected = indexed_page(source, index, field, offset, limit)
+    else:
+        raw = source.read_bytes()
+        if digest(raw) != source.stem:
+            raise MapError("Immutable result artifact checksum mismatch")
+        document = json.loads(raw)
+        selected = None
+        if field in document:
+            value = document[field]
+            if isinstance(value, dict):
+                start = min(offset, len(value))
+                end = min(offset + limit, len(value))
+                selected = (
+                    dict(islice(value.items(), start, end)),
+                    len(value),
+                    "entries",
+                )
+            elif isinstance(value, (list, str)):
+                selected = (
+                    value[offset : offset + limit],
+                    len(value),
+                    "characters" if isinstance(value, str) else "entries",
+                )
+            else:
+                selected = value if offset == 0 else None, 1, "values"
+    if selected is None:
         raise MapError(
             f"Unknown result field: {field[:80]}",
             {
@@ -122,16 +237,7 @@ def read_field(project, source, field, offset=0, limit=20):
                 "hint": "Select a name from response.omitted_fields.",
             },
         )
-    value = document[field]
-    limit = min(limit, 1000)
-    if isinstance(value, dict):
-        keys = list(value)[offset : offset + limit]
-        page, total, unit = {k: value[k] for k in keys}, len(value), "entries"
-    elif isinstance(value, (list, str)):
-        page, total = value[offset : offset + limit], len(value)
-        unit = "characters" if isinstance(value, str) else "entries"
-    else:
-        page, total, unit = value if offset == 0 else None, 1, "values"
+    page, total, unit = selected
     next_offset = offset + limit if offset + limit < total else None
     result = {
         "path": relative.as_posix(),

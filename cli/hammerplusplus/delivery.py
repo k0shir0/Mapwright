@@ -138,18 +138,18 @@ def pack_assets(bsp_path: Path, game: Path) -> dict:
     # offset instead of round-tripping collision/entities through another parser.
     fd, temporary = tempfile.mkstemp(prefix=".hammer-agent-", dir=bsp_path.parent)
     try:
-        with tempfile.TemporaryFile() as packed:
+        with os.fdopen(fd, "w+b") as output, tempfile.TemporaryFile() as packed:
             with zipfile.ZipFile(
                 packed, "w", compression=zipfile.ZIP_STORED
             ) as archive:
                 for name in bsp.pakfile.namelist():
                     with (
                         bsp.pakfile.open(name) as source,
-                        archive.open(name, "w", force_zip64=True) as output,
+                        archive.open(name, "w", force_zip64=True) as member,
                     ):
-                        shutil.copyfileobj(source, output, BUFFER)
+                        shutil.copyfileobj(source, member, BUFFER)
             packed_size = packed.tell()
-            with os.fdopen(fd, "w+b") as output, bsp_path.open("rb") as source:
+            with bsp_path.open("rb") as source:
                 if copy_hash(source, output) != original_revision:
                     raise BackendError("BSP changed during dependency packing")
                 output.write(bytes(-output.tell() % 4))
@@ -224,7 +224,37 @@ def package_map(project, build_dir: str, output: str) -> dict:
                             "Build revision changed; compile again before packaging"
                         )
                     expected[name] = revision
-                raw_receipt = json.dumps(receipt, indent=2).encode()
+                # Only distribute member names and verification facts. Local
+                # commands, paths and diagnostics stay in the build receipt.
+                manifest = {
+                    "assets": {"complete": True},
+                    "verification": {
+                        k: v
+                        for k, v in receipt.get("verification", {}).items()
+                        if k
+                        in (
+                            "compilation_succeeded",
+                            "assets_verified",
+                            "nav_present",
+                            "nav_parsed",
+                            "editor_rendering_verified",
+                            "gameplay_verified",
+                            "replay_bots_verified",
+                        )
+                        and isinstance(v, bool)
+                    },
+                    "scope": "Member SHA256 verified against local build. Requires Source runtime. Gameplay and rendering require separate verification.",
+                }
+                if receipt.get("mode") in ("bsp", "fast", "full"):
+                    manifest["mode"] = receipt["mode"]
+                for name, (path, revision) in members.items():
+                    manifest[path.suffix.lower()[1:]] = {
+                        "path": name,
+                        "revision": revision,
+                        "bytes": path.stat().st_size,
+                    }
+                manifest["nav"]["empty"] = manifest["nav"]["bytes"] == 0
+                raw_receipt = json.dumps(manifest, indent=2).encode()
                 archive.writestr("mapwright-receipt.json", raw_receipt)
                 expected["mapwright-receipt.json"] = digest(raw_receipt)
             output_stream.flush()
@@ -240,6 +270,12 @@ def package_map(project, build_dir: str, output: str) -> dict:
                 raise MapError("Build changed before package publication")
         revision = file_digest(temporary)
         size = Path(temporary).stat().st_size
+        from . import timeline
+
+        if size > timeline.MAX_BYTES:
+            raise MapError(
+                f"Package exceeds timeline limit of {timeline.MAX_BYTES} bytes"
+            )
         os.link(temporary, destination)
     finally:
         Path(temporary).unlink(missing_ok=True)

@@ -224,6 +224,39 @@ class ResearchRegressions(unittest.TestCase):
                 {"build_dir": result["build_dir"], "output": "stale.zip"},
             )
 
+    def test_packing_failures_close_output_and_preserve_original(self):
+        import os
+        from cli.hammerplusplus import delivery
+
+        game = self.assets()
+        bsp = self.root / "map.bsp"
+        material_bsp(bsp)
+        original = bsp.read_bytes()
+        make = tempfile.mkstemp
+        for module, name in [
+            (tempfile, "TemporaryFile"),
+            (delivery.shutil, "copyfileobj"),
+        ]:
+            handles = []
+
+            def capture(*args, **kwargs):
+                fd, path = make(*args, **kwargs)
+                handles.append(fd)
+                return fd, path
+
+            with (
+                patch.object(tempfile, "mkstemp", capture),
+                patch.object(module, name, side_effect=OSError("fixture")),
+            ):
+                with self.assertRaisesRegex(OSError, "fixture"):
+                    delivery.pack_assets(bsp, game)
+            self.assertTrue(handles)
+            for handle in handles:
+                with self.assertRaises(OSError):
+                    os.fstat(handle)
+            self.assertEqual(bsp.read_bytes(), original)
+            self.assertFalse(list(self.root.glob(".hammer-agent-*")))
+
     def test_missing_texture_fails_before_modifying_bsp(self):
         from cli.hammerplusplus.delivery import pack_assets
 

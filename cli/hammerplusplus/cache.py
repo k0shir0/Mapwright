@@ -28,7 +28,7 @@ class Cache:
             seen.add(id(item))
             size += sys.getsizeof(item)
             if size > self.budget:
-                return
+                return False
             if isinstance(item, dict):
                 pending.extend(item.keys())
                 pending.extend(item.values())
@@ -54,3 +54,4 @@ class Cache:
                 self.bytes -= removed
             self.entries[key] = (value, size)
             self.bytes += size
+            return True
